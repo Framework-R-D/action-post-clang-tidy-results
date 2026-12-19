@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -20,10 +22,23 @@ class ReportContainmentTests(unittest.TestCase):
         """Select one exact artifact while retaining the legacy default name."""
         action = yaml.safe_load((Path(__file__).parents[1] / "action.yaml").read_text())
         self.assertEqual(action["inputs"]["artifact-name"]["default"], "clang-tidy-check")
+        steps = action["runs"]["steps"]
         download = next(step for step in action["runs"]["steps"] if step.get("id") == "download")
         self.assertEqual(download["with"]["name"], "${{ inputs.artifact-name }}")
         self.assertEqual(download["with"]["path"], "${{ steps.report_dir.outputs.path }}")
         self.assertNotIn("pattern", download["with"])
+        report_dir = next(step for step in steps if step.get("id") == "report_dir")
+        validator = next(step for step in steps if step.get("id") == "check")
+        inline_comments = next(
+            step for step in steps if step.get("name") == "Post inline comments"
+        )
+        self.assertLess(steps.index(report_dir), steps.index(download))
+        self.assertEqual(
+            validator["env"]["TRUSTED_PYTHON"], "${{ steps.report_dir.outputs.python }}"
+        )
+        self.assertEqual(
+            inline_comments["with"]["python_path"], "${{ steps.report_dir.outputs.python }}"
+        )
 
     def test_trusted_python_ignores_checkout_and_pythonpath_modules(self) -> None:
         """Run actual probe and validation bodies with poisoned Python imports."""
@@ -57,6 +72,7 @@ class ReportContainmentTests(unittest.TestCase):
                         "INPUT_BUILD_PATH": tmp,
                         "DOWNLOAD_OUTCOME": "success",
                         "INPUT_PR_NUMBER": "1",
+                        "TRUSTED_PYTHON": sys.executable,
                     },
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -64,16 +80,16 @@ class ReportContainmentTests(unittest.TestCase):
                     marker.exists(), "Trusted Python imported checkout-controlled code"
                 )
                 if index == 0:
-                    self.assertRegex(output.read_text(), r"python=.+\n")
+                    self.assertRegex(output.read_text(), r"python=/.+\n")
                 else:
                     self.assertIn("has_fixes=true\n", output.read_text())
 
-    def test_python_path_is_set_only_for_supported_interpreters(self) -> None:
-        """Let the inline-comment action provision Python when the runner is too old."""
+    def test_python_requirement_fails_before_download_when_unavailable(self) -> None:
+        """Require one trusted supported interpreter before artifact handling."""
         action = Path(__file__).parents[1] / "action.yaml"
         scripts = re.findall(r"^      run: \|\n((?:        .*\n|\n)+)", action.read_text(), re.M)
         script = textwrap.dedent(scripts[0])
-        for exit_code, expected_python in [("0", True), ("1", False)]:
+        for exit_code, supported in [("0", True), ("1", False)]:
             with (
                 self.subTest(exit_code=exit_code),
                 tempfile.TemporaryDirectory(prefix="python-path-test-") as tmp,
@@ -93,9 +109,31 @@ class ReportContainmentTests(unittest.TestCase):
                         "GITHUB_OUTPUT": str(output),
                     },
                 )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                expected = f"python={python if expected_python else ''}\n"
-                self.assertIn(expected, output.read_text())
+                if supported:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"python={python}\n", output.read_text())
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Trusted Python 3.10 or newer is required", result.stdout)
+                    self.assertFalse(output.exists())
+
+        with tempfile.TemporaryDirectory(prefix="missing-python-test-") as tmp:
+            root = Path(tmp)
+            output = root / "outputs"
+            bash = shutil.which("bash") or "/bin/bash"
+            result = subprocess.run(
+                [bash, "-e", "-c", script],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": tmp,
+                    "RUNNER_TEMP": tmp,
+                    "GITHUB_OUTPUT": str(output),
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Trusted Python 3.10 or newer is required", result.stdout)
+            self.assertFalse(output.exists())
 
     def test_validation(self) -> None:
         """Run the shipped validation program with isolated artifact fixtures."""
@@ -125,6 +163,7 @@ class ReportContainmentTests(unittest.TestCase):
                         "INPUT_BUILD_PATH": tmp,
                         "DOWNLOAD_OUTCOME": "failure" if kind == "failed-download" else "success",
                         "INPUT_PR_NUMBER": "1\nspoof=true" if kind == "invalid-pr" else "1",
+                        "TRUSTED_PYTHON": sys.executable,
                     },
                 )
                 if kind in {"symlink", "oversized", "invalid-pr"}:
